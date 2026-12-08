@@ -2,7 +2,7 @@ name: POP bot
 on:
   workflow_dispatch:
   schedule:
-    - cron: '52 6,11,17 * * *'   # circa 7:52, 12:52 e 18:52 (d'estate un'ora dopo)
+    - cron: '52 5,6,7,10,11,12 * * *'   # orari di riserva: ne esce una sola al mattino e una a pranzo
 permissions:
   contents: write
 concurrency: pop
@@ -16,21 +16,31 @@ jobs:
         env:
           TOKEN: ${{ secrets.TOKEN }}
           CANALE: ${{ secrets.CANALE }}
+          EVENTO: ${{ github.event_name }}
         run: |
           python3 - <<'PY'
-          import html, json, os, re, sys, time, urllib.error, urllib.request
+          import datetime, html, json, os, random, re, sys, time, urllib.error, urllib.request
           import xml.etree.ElementTree as ET
           from email.utils import parsedate_to_datetime
+          from zoneinfo import ZoneInfo
 
-          FONTI = {
-              'ANSA': 'https://www.ansa.it/sito/notizie/topnews/topnews_rss.xml',
-              'Il Post': 'https://www.ilpost.it/feed/',
-              'Corriere della Sera': 'https://www.corriere.it/dynamic-feed/rss/section/Homepage.xml',
-              'la Repubblica': 'https://www.repubblica.it/rss/homepage/rss2.0.xml',
-              'Il Sole 24 Ore': 'https://www.ilsole24ore.com/rss/italia.xml',
-              'Il Fatto Quotidiano': 'https://www.ilfattoquotidiano.it/feed/',
-          }
-          QUANTE = 8
+          # (testata, feed, True = serve il filtro sugli argomenti)
+          FONTI = [
+              ('ANSA', 'https://www.ansa.it/sito/notizie/politica/politica_rss.xml', False),
+              ('ANSA', 'https://www.ansa.it/sito/notizie/economia/economia_rss.xml', True),
+              ('AGI', 'https://www.agi.it/politica/rss', False),
+              ('Corriere della Sera', 'https://www.corriere.it/dynamic-feed/rss/section/Politica.xml', False),
+              ('la Repubblica', 'https://www.repubblica.it/rss/politica/rss2.0.xml', False),
+              ('Il Sole 24 Ore', 'https://www.ilsole24ore.com/rss/italia.xml', True),
+              ('Il Post', 'https://www.ilpost.it/feed/', True),
+              ('Il Fatto Quotidiano', 'https://www.ilfattoquotidiano.it/feed/', True),
+              ('il Giornale', 'https://www.ilgiornale.it/feed.xml', True),
+              ('Libero', 'https://www.liberoquotidiano.it/rss.xml', True),
+              ('Openpolis', 'https://www.openpolis.it/feed/', False),
+              ('Istat', 'https://www.istat.it/feed/', False),
+          ]
+          TEMI = re.compile(r"\b(govern\w+|minist\w+|parlament\w+|senat\w+|camera dei deputati|deputat\w+|decret\w+|legge|leggi|ddl|riform\w+|emendament\w+|referendum|elezion\w+|elettoral\w+|votazion\w+|sondagg\w+|premier|quirinale|palazzo chigi|maggioranza|opposizion\w+|centrodestra|centrosinistra|campo largo|partit[oi] democratico|pd|m5s|avs|fratelli d.italia|fdi|lega|forza italia|azione di calenda|italia viva|meloni|schlein|conte|salvini|tajani|renzi|calenda|fratoianni|bonelli|mattarella|giorgetti|ue|unione europea|commissione europea|bruxelles|manovra|bilancio dello stato|legge di bilancio|deficit|debito pubblico|pil|inflazione|istat|bankitalia|bce|corte dei conti|tass[ae]|fisco|fiscal\w+|irpef|iva|bonus|condono|stipend\w+|salar\w+|pension\w+|inps|bollett\w+|sanit\w+|ospedal\w+|liste d.attesa|scuol\w+|universit\w+|lavoro|occupazion\w+|disoccupa\w+|sciopero|sindacat\w+|affitt\w+|pnrr|appalt\w+|autonomia differenziata|migrant\w+|giustizia|consulta|cittadinanza)\b", re.I)
+          FUORI = re.compile(r"\b(oroscopo|serie [abc]|calcio|calciomercato|champions|formula 1|f1|motogp|tennis|sinner|grande fratello|sanremo|gossip|superenalotto|lotto|ricett\w+|gp|juve\w*|inter|milan|omicid\w+|stupr\w+|femminicid\w+|borsa:)", re.I)
 
           token = os.environ['TOKEN'].strip()
           canale = os.environ['CANALE'].strip()
@@ -45,47 +55,85 @@ jobs:
               viste = {}
 
           adesso = time.time()
+          roma = ZoneInfo('Europe/Rome')
+          ora = datetime.datetime.fromtimestamp(adesso, roma)
+          minuti = ora.hour * 60 + ora.minute
+          prova = os.environ.get('EVENTO') == 'workflow_dispatch'
+          if 450 <= minuti < 660:
+              uscita, quante, titolone = '_mattina', 5, 'POP! Le notizie da sapere'
+          elif 750 <= minuti < 960:
+              uscita, quante, titolone = '_pranzo', 3, 'POP! Le novità di oggi'
+          elif prova:
+              uscita, quante, titolone = '', 5, 'POP! Le notizie da sapere'
+          else:
+              print('Non è ora di pubblicare')
+              sys.exit()
+          if not prova and uscita in viste and datetime.datetime.fromtimestamp(viste[uscita], roma).date() == ora.date():
+              print('Già pubblicato')
+              sys.exit()
+
           nuove = {}
           lette = 0
-          for nome, url in FONTI.items():
+          for nome, url, filtro in FONTI:
               try:
                   req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (compatible; POPbot/1.0)'})
-                  root = ET.fromstring(urllib.request.urlopen(req, timeout=20).read(5_000_000))
-                  lista = []
+                  root = ET.fromstring(urllib.request.urlopen(req, timeout=20).read(5_000_000).strip())
+                  tutte = ok = 0
                   for it in root.iter('item'):
                       titolo = re.sub(r'<[^>]+>', '', html.unescape(it.findtext('title') or ''))
                       titolo = ' '.join(titolo.replace('++', ' ').split())[:220]
                       link = (it.findtext('link') or '').strip()
                       if not titolo or not link.startswith(('http://', 'https://')):
                           continue
+                      tutte += 1
                       try:
                           quando = parsedate_to_datetime(it.findtext('pubDate')).timestamp()
                       except Exception:
                           quando = adesso
-                      lista.append((quando, titolo, link, re.sub(r'[?#].*$', '', link)))
-                  lette += len(lista)
-                  fresche = [n for n in lista if n[0] > adesso - 86400 and n[3] not in viste]
-                  nuove[nome] = sorted(fresche, reverse=True)
-                  print(f'OK  {nome}: {len(lista)} notizie, {len(fresche)} nuove')
+                      chiave = re.sub(r'[?#].*$', '', link)
+                      if quando < adesso - 86400 or (chiave in viste and not prova):
+                          continue
+                      if FUORI.search(titolo) or (filtro and not TEMI.search(titolo)):
+                          continue
+                      ok += 1
+                      nuove.setdefault(nome, []).append((quando, titolo, link, chiave))
+                  lette += tutte
+                  print(f'OK  {nome}: {tutte} lette, {ok} adatte a POP')
               except Exception as e:
                   print(f'NO  {nome}: {e}')
           if not lette:
               sys.exit('Nessuna testata raggiungibile')
 
-          # a turno una notizia per testata, così nessuna domina
+          def parole(t):
+              return {p for p in re.findall(r'\w+', t.lower()) if len(p) > 3}
+
+          def doppione(t):
+              a = parole(t)
+              usciti = [s[1][1] for s in scelte]
+              if not prova:
+                  usciti += [k[2:] for k in viste if k.startswith('t:')]
+              return any(a and len(a & parole(u)) / max(1, min(len(a), len(parole(u)))) >= 0.5 for u in usciti)
+
+          # a turno una notizia per testata, in ordine casuale: stesso spazio per tutte
           scelte = []
-          for i in range(QUANTE):
-              for nome, lista in nuove.items():
-                  if i < len(lista) and len(scelte) < QUANTE:
-                      scelte.append((nome, lista[i]))
+          code = [(n, sorted(l, reverse=True)) for n, l in nuove.items()]
+          random.shuffle(code)
+          while len(scelte) < quante and any(l for _, l in code):
+              for nome, lista in code:
+                  while lista and len(scelte) < quante:
+                      n = lista.pop(0)
+                      if not doppione(n[1]):
+                          scelte.append((nome, n))
+                          break
           if not scelte:
-              print('Nessuna novità')
+              print('Nessuna novità adatta')
               sys.exit()
 
-          testo = '<b>POP! Scoppia la bolla.</b>'
+          testo = f'<b>{titolone}</b>'
           for nome, (_, titolo, link, _) in scelte:
               testo += f'\n\n▪️ <a href="{html.escape(link)}">{html.escape(titolo)}</a>\n<i>{nome}</i>'
           dati = json.dumps({'chat_id': canale, 'text': testo, 'parse_mode': 'HTML',
+                             'disable_notification': False,
                              'link_preview_options': {'is_disabled': True}}).encode()
           try:
               urllib.request.urlopen(urllib.request.Request(
@@ -94,9 +142,11 @@ jobs:
               sys.exit('Telegram ha rifiutato: ' + e.read().decode('utf-8', 'replace'))
           print(f'Pubblicate {len(scelte)} notizie')
 
-          for lista in nuove.values():
-              for n in lista:
-                  viste[n[3]] = int(adesso)
+          for _, n in scelte:
+              viste[n[3]] = int(adesso)
+              viste['t:' + n[1]] = int(adesso)
+          if uscita and not prova:
+              viste[uscita] = int(adesso)
           viste = {k: v for k, v in viste.items() if v > adesso - 3 * 86400}
           json.dump(viste, open('viste.json', 'w'))
           PY
@@ -106,4 +156,4 @@ jobs:
           git config user.name "POP bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add viste.json
-          git diff --cached --quiet || { git commit -qm "Notizie pubblicate"; git push -q; }
+          git diff --cached --quiet || { git commit -qm "Notizie pubblicate"; git pull -q --rebase; git push -q; }

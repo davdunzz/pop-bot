@@ -1,0 +1,109 @@
+name: POP bot
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '52 6,11,17 * * *'   # circa 7:52, 12:52 e 18:52 (d'estate un'ora dopo)
+permissions:
+  contents: write
+concurrency: pop
+jobs:
+  pop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Leggi le notizie e pubblica sul canale
+        env:
+          TOKEN: ${{ secrets.TOKEN }}
+          CANALE: ${{ secrets.CANALE }}
+        run: |
+          python3 - <<'PY'
+          import html, json, os, re, sys, time, urllib.error, urllib.request
+          import xml.etree.ElementTree as ET
+          from email.utils import parsedate_to_datetime
+
+          FONTI = {
+              'ANSA': 'https://www.ansa.it/sito/notizie/topnews/topnews_rss.xml',
+              'Il Post': 'https://www.ilpost.it/feed/',
+              'Corriere della Sera': 'https://www.corriere.it/dynamic-feed/rss/section/Homepage.xml',
+              'la Repubblica': 'https://www.repubblica.it/rss/homepage/rss2.0.xml',
+              'Il Sole 24 Ore': 'https://www.ilsole24ore.com/rss/italia.xml',
+              'Il Fatto Quotidiano': 'https://www.ilfattoquotidiano.it/feed/',
+          }
+          QUANTE = 8
+
+          token = os.environ['TOKEN'].strip()
+          canale = os.environ['CANALE'].strip()
+          if not token or not canale:
+              sys.exit('Mancano i Secrets: aggiungi TOKEN e CANALE in Settings > Secrets and variables > Actions')
+          if not canale.startswith(('@', '-')):
+              canale = '@' + canale
+
+          try:
+              viste = json.load(open('viste.json'))
+          except (OSError, ValueError):
+              viste = {}
+
+          adesso = time.time()
+          nuove = {}
+          lette = 0
+          for nome, url in FONTI.items():
+              try:
+                  req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (compatible; POPbot/1.0)'})
+                  root = ET.fromstring(urllib.request.urlopen(req, timeout=20).read(5_000_000))
+                  lista = []
+                  for it in root.iter('item'):
+                      titolo = re.sub(r'<[^>]+>', '', html.unescape(it.findtext('title') or ''))
+                      titolo = ' '.join(titolo.replace('++', ' ').split())[:220]
+                      link = (it.findtext('link') or '').strip()
+                      if not titolo or not link.startswith(('http://', 'https://')):
+                          continue
+                      try:
+                          quando = parsedate_to_datetime(it.findtext('pubDate')).timestamp()
+                      except Exception:
+                          quando = adesso
+                      lista.append((quando, titolo, link, re.sub(r'[?#].*$', '', link)))
+                  lette += len(lista)
+                  fresche = [n for n in lista if n[0] > adesso - 86400 and n[3] not in viste]
+                  nuove[nome] = sorted(fresche, reverse=True)
+                  print(f'OK  {nome}: {len(lista)} notizie, {len(fresche)} nuove')
+              except Exception as e:
+                  print(f'NO  {nome}: {e}')
+          if not lette:
+              sys.exit('Nessuna testata raggiungibile')
+
+          # a turno una notizia per testata, così nessuna domina
+          scelte = []
+          for i in range(QUANTE):
+              for nome, lista in nuove.items():
+                  if i < len(lista) and len(scelte) < QUANTE:
+                      scelte.append((nome, lista[i]))
+          if not scelte:
+              print('Nessuna novità')
+              sys.exit()
+
+          testo = '<b>POP! Scoppia la bolla.</b>'
+          for nome, (_, titolo, link, _) in scelte:
+              testo += f'\n\n▪️ <a href="{html.escape(link)}">{html.escape(titolo)}</a>\n<i>{nome}</i>'
+          dati = json.dumps({'chat_id': canale, 'text': testo, 'parse_mode': 'HTML',
+                             'link_preview_options': {'is_disabled': True}}).encode()
+          try:
+              urllib.request.urlopen(urllib.request.Request(
+                  f'https://api.telegram.org/bot{token}/sendMessage', dati, {'Content-Type': 'application/json'}), timeout=20)
+          except urllib.error.HTTPError as e:
+              sys.exit('Telegram ha rifiutato: ' + e.read().decode('utf-8', 'replace'))
+          print(f'Pubblicate {len(scelte)} notizie')
+
+          for lista in nuove.values():
+              for n in lista:
+                  viste[n[3]] = int(adesso)
+          viste = {k: v for k, v in viste.items() if v > adesso - 3 * 86400}
+          json.dump(viste, open('viste.json', 'w'))
+          PY
+      - name: Ricorda le notizie già pubblicate
+        run: |
+          [ -f viste.json ] || exit 0
+          git config user.name "POP bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add viste.json
+          git diff --cached --quiet || { git commit -qm "Notizie pubblicate"; git push -q; }

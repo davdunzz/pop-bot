@@ -129,18 +129,61 @@ jobs:
               print('Nessuna novità adatta')
               sys.exit()
 
-          testo = f'<b>{titolone}</b>'
-          for nome, (_, titolo, link, _) in scelte:
-              testo += f'\n\n▪️ <a href="{html.escape(link)}">{html.escape(titolo)}</a>\n<i>{nome}</i>'
-          dati = json.dumps({'chat_id': canale, 'text': testo, 'parse_mode': 'HTML',
-                             'disable_notification': False,
-                             'link_preview_options': {'is_disabled': True}}).encode()
-          try:
+          def riga(titolo, link):
+              return f'▪️ <a href="{html.escape(link)}">{html.escape(titolo)}</a>'
+
+          def invia(testo, silenzioso):
+              dati = json.dumps({'chat_id': canale, 'text': testo, 'parse_mode': 'HTML',
+                                 'disable_notification': silenzioso,
+                                 'link_preview_options': {'is_disabled': True}}).encode()
               urllib.request.urlopen(urllib.request.Request(
                   f'https://api.telegram.org/bot{token}/sendMessage', dati, {'Content-Type': 'application/json'}), timeout=20)
+
+          # 1) le principali, con notifica
+          testo = f'<b>{titolone}</b>'
+          for nome, (_, titolo, link, _) in scelte:
+              testo += f'\n\n{riga(titolo, link)}\n<i>{nome}</i>'
+          try:
+              invia(testo, False)
           except urllib.error.HTTPError as e:
               sys.exit('Telegram ha rifiutato: ' + e.read().decode('utf-8', 'replace'))
-          print(f'Pubblicate {len(scelte)} notizie')
+          print(f'Pubblicate {len(scelte)} notizie principali')
+
+          # 2) tutte le altre, senza suono, divise per testata
+          fatte = {n[3] for _, n in scelte}
+          titoli = {n[1].lower() for _, n in scelte}
+          messaggi, testo, voci, lungo = [], '<b>POP! Tutte le altre</b>', [], 30
+          for nome in sorted(nuove):
+              primo = True
+              for n in sorted(nuove[nome], reverse=True):
+                  if n[3] in fatte:
+                      continue
+                  fatte.add(n[3])
+                  if n[1].lower() in titoli:
+                      continue
+                  titoli.add(n[1].lower())
+                  pezzo = len(n[1]) + 45
+                  if lungo + pezzo > 3600 or len(voci) >= 35:
+                      messaggi.append((testo, voci))
+                      testo, voci, lungo, primo = '<b>POP! Tutte le altre (continua)</b>', [], 40, True
+                  if primo:
+                      testo += f'\n\n<b>{nome}</b>'
+                      primo = False
+                  testo += '\n' + riga(n[1], n[2])
+                  voci.append(n[3])
+                  lungo += pezzo
+          if voci:
+              messaggi.append((testo, voci))
+          for testo, voci in messaggi:
+              time.sleep(3)
+              try:
+                  invia(testo, True)
+                  for k in voci:
+                      viste[k] = int(adesso)
+                  print(f'Pubblicate altre {len(voci)} notizie in silenzioso')
+              except Exception as e:
+                  print(f'NO  elenco completo: {getattr(e, "code", e)}')
+                  break
 
           for _, n in scelte:
               viste[n[3]] = int(adesso)
